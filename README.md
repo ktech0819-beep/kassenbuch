@@ -16,6 +16,7 @@ Falls tkinter fehlt (Linux): `sudo apt install python3-tk`
 - **Einträge erfassen**: Datum (TT.MM.JJJJ oder JJJJ-MM-TT), Art (Ausgabe/Einnahme), Kategorie, Betrag (deutsches Format: `1234,56` oder `1.234,56`), Notiz
 - **Vordefinierte Kategorien**: Miete, Strom, Wasser, Internet/Handy, Versicherung, Lebensmittel, Mobilität, Streaming, Sonstiges – sowie Gehalt und Sonstige Einnahmen
 - **Übersicht**: Tabelle aller Einträge mit Filter nach Jahr und Monat; Summen für Einnahmen, Ausgaben und Saldo
+- **Diagramm-Tab**: Balkendiagramm mit Einnahmen (grün) und Ausgaben (rot) je Monat sowie dem Saldo (Delta) als blaue Linie; bei „Jahr: Alle" wird der Verlauf über alle Jahre angezeigt
 - **Kategorie-Aufstellung**: Beträge je Kategorie für den gewählten Zeitraum
 - **Löschen** einzelner Einträge (mit Rückfrage)
 - **CSV-Export** (Excel-kompatibel, Semikolon-getrennt) der angezeigten Einträge

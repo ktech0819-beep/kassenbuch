@@ -35,6 +35,16 @@ pypdf`) und erkennt per Heuristik Zeilen mit Datum und Betrag. Saldo- und
 Summenzeilen werden ignoriert. Prüfe die Vorschau vor dem Übernehmen – nicht
 erkannte Buchungen lassen sich manuell nachtragen.
 
+**ING-Kontoauszüge** werden gezielt unterstützt, auch wenn Datum und Betrag in
+getrennten Zeilen stehen:
+
+- Datumzeile (z. B. `05.01.2026` oder `05.01.`) gefolgt von Beschreibungszeilen
+  und einer Betragzeile (z. B. `-1.234,56 S`)
+- Kennzeichnungen `S` (Soll/Ausgabe) und `H` (Haben/Einnahme) am Betrag
+- Jahreszahlen, die im Datum fehlen, werden aus der Zeitspanne des Auszugs
+  abgeleitet (z. B. `Zeitraum: 01.01.2026 - 31.01.2026`)
+- Textzeilen wie `Lastschrift`/`SEPA-LASTSCHRIFT` werden aus der Notiz gefiltert
+
 ## Datenspeicherung
 
 Alle Daten liegen in `kassenbuch_daten.json` im selben Ordner – eine einfache, mitnehmbare Datei (Backup = Datei kopieren). Beschädigte oder fremde Datensätze werden beim Laden automatisch gefiltert.

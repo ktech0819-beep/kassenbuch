@@ -229,10 +229,57 @@ def export_csv(entries, path):
 
 
 DATE_LINE_RE = re.compile(r"\b(\d{1,2}\.\d{1,2}\.\d{2,4})\b")
-AMOUNT_LINE_RE = re.compile(r"(-?)\s*((?:\d{1,3}(?:\.\d{3})+|\d+),\d{2})(-?)")
+AMOUNT_LINE_RE = re.compile(r"(-?)\s*((?:\d{1,3}(?:\.\d{3})+|\d+),\d{2})(-?)\s*([SH])?")
+AMOUNT_ONLY_RE = re.compile(
+    r"^([-+]?)\s*((?:\d{1,3}(?:\.\d{3})+|\d+),\d{2})\s*([SH])?$", re.I)
+DATE_ONLY_RE = re.compile(
+    r"^(\d{1,2}\.\d{1,2}\.(\d{4}|\d{2})?)"
+    r"(\s+\d{1,2}\.\d{1,2}\.(\d{4}|\d{2})?)?$")
+DATE_TOKEN_RE = re.compile(r"\b(\d{1,2}\.\d{1,2}\.(\d{4}|\d{2})?)\b")
 SKIP_LINE_WORDS = (
     "saldo", "summe", "kontostand", "übertrag", "uebertrag", "zwischensumme",
+    "kontoauszug", "zeitraum", "seite", "buchungstag", "wertstellung",
+    "kontonummer", "kundennummer", "kundennr", "iban", "blz",
 )
+GENERIC_NOTE_LINES = {
+    "lastschrift", "gutschrift", "überweisung", "ueberweisung", "abbuchung",
+    "sepa-lastschrift", "sepa-gutschrift", "sepa-überweisung",
+    "sepa-ueberweisung", "kartenzahlung", "sonstige",
+}
+
+
+def _full_date(token, default_year):
+    parts = token.split(".")
+    if len(parts) < 2:
+        return None
+    year_part = parts[2] if len(parts) >= 3 and parts[2] else str(default_year)
+    if len(year_part) == 2:
+        year_part = "20" + year_part
+    return normalize_date("%s.%s.%s" % (parts[0], parts[1], year_part))
+
+
+def _statement_year(text):
+    match = re.search(r"zeitraum[^\n]{0,60}?(\d{1,2}\.\d{1,2}\.(\d{4}))", text, re.I)
+    if match:
+        return int(match.group(2))
+    match = re.search(r"kontoauszug[^\n]{0,40}?(\d{1,3})/(\d{4})", text, re.I)
+    if match:
+        return int(match.group(2))
+    for token in DATE_TOKEN_RE.finditer(text):
+        iso = _full_date(token.group(1), None)
+        if iso:
+            return int(iso[:4])
+    return datetime.date.today().year
+
+
+def _sign_from(match, suffix_group):
+    negative = bool(match.group(1)) or bool(match.group(3))
+    suffix = (match.group(suffix_group) or "").upper()
+    if suffix == "S":
+        negative = True
+    elif suffix == "H":
+        negative = False
+    return negative
 
 
 def parse_bank_amount(text):
@@ -289,34 +336,71 @@ def parse_csv_text(text):
 
 
 def parse_bank_lines(text):
+    year = _statement_year(text)
     parsed = []
-    for line in text.splitlines():
-        if not line.strip():
+    pending = None
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
             continue
         lowered = line.lower()
         if any(word in lowered for word in SKIP_LINE_WORDS):
             continue
+
+        amount_only = AMOUNT_ONLY_RE.fullmatch(line)
+        if amount_only:
+            if pending is None:
+                continue
+            cents = parse_amount(amount_only.group(2))
+            if cents is None:
+                continue
+            if _sign_from(amount_only, 3):
+                cents = -cents
+            parsed.append({
+                "date": pending["date"],
+                "cents": cents,
+                "note": " ".join(pending["notes"])[:120],
+            })
+            pending = None
+            continue
+
+        date_only = DATE_ONLY_RE.fullmatch(line)
+        if date_only:
+            iso = _full_date(date_only.group(1), year)
+            if iso:
+                pending = {"date": iso, "notes": []}
+            continue
+
         date_match = DATE_LINE_RE.search(line)
-        if not date_match:
-            continue
-        iso = normalize_date(date_match.group(0))
-        if not iso:
-            continue
         amounts = list(AMOUNT_LINE_RE.finditer(line))
-        if not amounts:
-            continue
-        match = amounts[-1]
-        negative = bool(match.group(1)) or bool(match.group(3))
-        cents = parse_amount(match.group(2))
-        if cents is None:
-            continue
-        if negative:
-            cents = -cents
-        note = line[:match.start()] + " " + line[match.end():]
-        note = DATE_LINE_RE.sub(" ", note)
-        note = re.sub(r"[-+]?\d[\d.,]*,?\d{0,2}", " ", note)
-        note = re.sub(r"\s{2,}", " ", note).strip(" -;.,")
-        parsed.append({"date": iso, "cents": cents, "note": note[:120]})
+        if date_match and amounts:
+            iso = _full_date(date_match.group(1), year)
+            match = amounts[-1]
+            cents = parse_amount(match.group(2))
+            if iso and cents is not None:
+                if _sign_from(match, 4):
+                    cents = -cents
+                note = line[:match.start()] + " " + line[match.end():]
+                note = DATE_LINE_RE.sub(" ", note)
+                note = re.sub(r"[-+]?\d[\d.,]*,?\d{0,2}", " ", note)
+                note = re.sub(r"\s{2,}", " ", note).strip(" -;.,")
+                parsed.append({"date": iso, "cents": cents, "note": note[:120]})
+                continue
+
+        if date_match:
+            iso = _full_date(date_match.group(1), year)
+            if iso:
+                pending = {"date": iso, "notes": []}
+                rest = line[date_match.end():].strip()
+                if rest:
+                    pending["notes"].append(rest)
+                continue
+
+        if pending is not None:
+            if lowered not in GENERIC_NOTE_LINES and not lowered.startswith("sepa-"):
+                pending["notes"].append(line)
+
     return parsed
 
 
@@ -391,17 +475,22 @@ def _extract_pdf_text_builtin(path):
             pass
         if b"(" not in raw:
             continue
-        parts = []
-        for string_match in re.finditer(rb"\((?:\\.|[^\\()])*\)", raw):
-            part = string_match.group(0)[1:-1]
-            part = re.sub(rb"\\([()\\])", rb"\1", part)
-            part = re.sub(
-                rb"\\([0-7]{1,3})",
-                lambda octal: bytes([int(octal.group(1), 8) & 0xFF]),
-                part)
-            parts.append(part)
-        if parts:
-            chunks.append(b"\n".join(parts).decode("latin-1", "replace"))
+        lines = []
+        for op_match in re.finditer(
+                rb"\((?:\\.|[^\\()])*\)\s*Tj|\[.*?\]\s*TJ", raw, re.S):
+            parts = []
+            for string_match in re.finditer(rb"\((?:\\.|[^\\()])*\)", op_match.group(0)):
+                part = string_match.group(0)[1:-1]
+                part = re.sub(rb"\\([()\\])", rb"\1", part)
+                part = re.sub(
+                    rb"\\([0-7]{1,3})",
+                    lambda octal: bytes([int(octal.group(1), 8) & 0xFF]),
+                    part)
+                parts.append(part)
+            if parts:
+                lines.append(b" ".join(parts).decode("latin-1", "replace"))
+        if lines:
+            chunks.append("\n".join(lines))
     return "\n".join(chunks)
 
 

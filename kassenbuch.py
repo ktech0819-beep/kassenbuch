@@ -351,7 +351,7 @@ def parse_bank_lines(text):
         if amounts_only:
             if pending is None:
                 continue
-            match = amount_matches[0]
+            match = amount_matches[-1]
             cents = parse_amount(match.group(2))
             if cents is None:
                 continue
@@ -375,7 +375,7 @@ def parse_bank_lines(text):
         date_match = DATE_LINE_RE.search(line)
         if date_match and amount_matches:
             iso = _full_date(date_match.group(1), year)
-            match = amount_matches[-2] if len(amount_matches) >= 2 else amount_matches[-1]
+            match = amount_matches[-1]
             cents = parse_amount(match.group(2))
             if iso and cents is not None:
                 if _sign_from(match, 4):
@@ -893,7 +893,20 @@ if TK_AVAILABLE:
                        command=preview.destroy).pack(side="right", padx=8)
 
 
+def debug_import(path):
+    text = extract_pdf_text(path) if path.lower().endswith(".pdf") else open(
+        path, "r", encoding="utf-8-sig", errors="replace").read()
+    print("=== Extrahierter Text ===")
+    print(text)
+    print("=== Erkannte Buchungen ===")
+    for entry in parse_bank_lines(text):
+        print("%s  %s  %s" % (entry["date"], cents_to_euro(entry["cents"]), entry["note"]))
+    return 0
+
+
 def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "--debug-import":
+        return debug_import(sys.argv[2])
     if not TK_AVAILABLE:
         print("tkinter ist nicht verfügbar. Bitte Python mit tkinter installieren,")
         print("z. B. mit: sudo apt install python3-tk")

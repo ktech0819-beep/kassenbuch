@@ -348,7 +348,34 @@ def _is_noise_note(lowered):
     return False
 
 
+def _normalize_statement_text(text):
+    replacements = {
+        "\u2212": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u00a0": " ",
+        "\u202f": " ",
+        "\u2009": " ",
+        "\u2007": " ",
+    }
+    for old, new in replacements.items():
+        text = text.replace(old, new)
+    return text
+
+
+def _amounts_only_line(line, amount_matches):
+    if not amount_matches:
+        return False
+    if DATE_LINE_RE.search(line):
+        return False
+    rest = AMOUNT_LINE_RE.sub(" ", line)
+    rest = re.sub(r"(?i)\b[hs]\b", " ", rest)
+    rest = rest.replace("€", " ").replace("EUR", " ").replace("EUR", " ")
+    return not re.search(r"[A-Za-zÄÖÜäöüß]", rest)
+
+
 def parse_bank_lines(text):
+    text = _normalize_statement_text(text)
     year = _statement_year(text)
     parsed = []
     pending = None
@@ -362,7 +389,7 @@ def parse_bank_lines(text):
             continue
 
         amount_matches = list(AMOUNT_LINE_RE.finditer(line))
-        amounts_only = bool(amount_matches) and not AMOUNT_LINE_RE.sub(" ", line).strip()
+        amounts_only = _amounts_only_line(line, amount_matches)
         if amounts_only:
             if pending is None:
                 continue

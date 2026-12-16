@@ -229,7 +229,8 @@ def export_csv(entries, path):
 
 
 DATE_LINE_RE = re.compile(r"\b(\d{1,2}\.\d{1,2}\.\d{2,4})\b")
-AMOUNT_LINE_RE = re.compile(r"(-?)\s*((?:\d{1,3}(?:\.\d{3})+|\d+),\d{2})(-?)\s*([SH])?")
+AMOUNT_LINE_RE = re.compile(
+    r"(-?)\s*((?:\d{1,3}(?:\.\d{3})+|\d+),\d{2})\s*([SH])?(?:\s*(?:€|EUR))?")
 DATE_ONLY_RE = re.compile(
     r"^(\d{1,2}\.\d{1,2}\.(\d{4}|\d{2})?)"
     r"(\s+\d{1,2}\.\d{1,2}\.(\d{4}|\d{2})?)?$")
@@ -333,6 +334,20 @@ def parse_csv_text(text):
     return parsed
 
 
+def _is_noise_note(lowered):
+    if lowered in GENERIC_NOTE_LINES or lowered.startswith("sepa-"):
+        return True
+    if "ing-diba" in lowered or "diba ag" in lowered:
+        return True
+    if lowered.startswith("nr "):
+        return True
+    if "google pay" in lowered or re.search(r"arn\d{6,}", lowered):
+        return True
+    if re.fullmatch(r"[\d.\s]{10,}", lowered):
+        return True
+    return False
+
+
 def parse_bank_lines(text):
     year = _statement_year(text)
     parsed = []
@@ -355,7 +370,7 @@ def parse_bank_lines(text):
             cents = parse_amount(match.group(2))
             if cents is None:
                 continue
-            if _sign_from(match, 4):
+            if _sign_from(match, 3):
                 cents = -cents
             parsed.append({
                 "date": pending["date"],
@@ -378,11 +393,12 @@ def parse_bank_lines(text):
             match = amount_matches[-1]
             cents = parse_amount(match.group(2))
             if iso and cents is not None:
-                if _sign_from(match, 4):
+                if _sign_from(match, 3):
                     cents = -cents
                 note = line[:match.start()] + " " + line[match.end():]
                 note = DATE_LINE_RE.sub(" ", note)
                 note = re.sub(r"[-+]?\d[\d.,]*,?\d{0,2}", " ", note)
+                note = note.replace("€", " ").replace("EUR", " ")
                 note = re.sub(r"(?i)\b[hs]\b", " ", note)
                 note = re.sub(r"\s{2,}", " ", note).strip(" -;.,")
                 parsed.append({"date": iso, "cents": cents, "note": note[:120]})
@@ -391,14 +407,17 @@ def parse_bank_lines(text):
         if date_match:
             iso = _full_date(date_match.group(1), year)
             if iso:
-                pending = {"date": iso, "notes": []}
-                rest = line[date_match.end():].strip()
-                if rest:
-                    pending["notes"].append(rest)
+                if pending is None or (pending["date"] != iso and not pending["notes"]):
+                    pending = {"date": iso, "notes": []}
+                    rest = line[date_match.end():].strip()
+                    if rest and not _is_noise_note(lowered):
+                        pending["notes"].append(rest)
+                elif not _is_noise_note(lowered):
+                    pending["notes"].append(line)
                 continue
 
         if pending is not None:
-            if lowered not in GENERIC_NOTE_LINES and not lowered.startswith("sepa-"):
+            if not _is_noise_note(lowered):
                 pending["notes"].append(line)
 
     return parsed

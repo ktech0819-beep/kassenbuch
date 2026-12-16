@@ -35,18 +35,26 @@ pypdf`) und erkennt per Heuristik Zeilen mit Datum und Betrag. Saldo- und
 Summenzeilen werden ignoriert. Prüfe die Vorschau vor dem Übernehmen – nicht
 erkannte Buchungen lassen sich manuell nachtragen.
 
-**ING-Kontoauszüge** werden gezielt unterstützt, auch wenn Datum und Betrag in
-getrennten Zeilen stehen:
+**ING-Kontoauszüge** werden gezielt unterstützt. Erkanntes Format: zwei
+Datumzeilen, Beschreibungszeilen, dann eine Betragzeile mit **Saldo und
+Buchungsbetrag** (in dieser Reihenfolge), jeweils mit `€`-Zeichen:
 
-- Datumzeile (z. B. `05.01.2026` oder `05.01.`) gefolgt von Beschreibungszeilen
-  und einer Betragzeile (z. B. `-1.234,56 S`)
-- Kennzeichnungen `S` (Soll/Ausgabe) und `H` (Haben/Einnahme) am Betrag
+```
+30.11.2026
+30.11.2026
+Hatzelmann
+Lastschrift
+ING-DIBA AG 5336773681 30.11.2026
+-312,23 € -562,66 €
+```
+
+- Der **letzte Betrag** der Betragzeile ist der Buchungsbetrag, der erste ist
+  der Saldo; gilt auch, wenn Betrag und Saldo ohne `€`-Zeichen auftreten
+- Kennzeichnungen `S` (Soll) und `H` (Haben) am Betrag werden ausgewertet
 - Jahreszahlen, die im Datum fehlen, werden aus der Zeitspanne des Auszugs
   abgeleitet (z. B. `Zeitraum: 01.01.2026 - 31.01.2026`)
-- Stehen in einer Zeile **Betrag und Saldo** hintereinander (z. B.
-  `15.01.2026 MIETE JANUAR -1.234,56 S 4.265,44 H`), wird der vorletzte Wert
-  als Buchungsbetrag gewertet, der letzte (Saldo) ignoriert
-- Textzeilen wie `Lastschrift`/`SEPA-LASTSCHRIFT` werden aus der Notiz gefiltert
+- Rauschen (`ING-DIBA AG …`, `NR …`, Referenznummern mit `ARN…`/`Google Pay`,
+  `Lastschrift`/`SEPA-…`) wird aus der Notiz gefiltert
 
 ## Datenspeicherung
 

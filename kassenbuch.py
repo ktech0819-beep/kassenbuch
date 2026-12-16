@@ -177,6 +177,43 @@ def category_totals(entries, kind):
     return result
 
 
+def time_series(entries, year=None):
+    if year is not None:
+        labels = list(MONTH_NAMES)
+        income = [0] * 12
+        expense = [0] * 12
+        for entry in filter_entries(entries, year, None):
+            index = int(entry["date"][5:7]) - 1
+            if entry["kind"] == "Einnahme":
+                income[index] += entry["cents"]
+            else:
+                expense[index] += entry["cents"]
+        return labels, income, expense
+    years = sorted({int(entry["date"][:4]) for entry in entries})
+    labels = [str(y) for y in years]
+    income = [0] * len(years)
+    expense = [0] * len(years)
+    index_of = {y: i for i, y in enumerate(years)}
+    for entry in entries:
+        index = index_of[int(entry["date"][:4])]
+        if entry["kind"] == "Einnahme":
+            income[index] += entry["cents"]
+        else:
+            expense[index] += entry["cents"]
+    return labels, income, expense
+
+
+def nice_ceiling(value_cents):
+    if value_cents <= 0:
+        return 1
+    exponent = max(0, len(str(value_cents)) - 1)
+    for factor in (1, 2, 5, 10):
+        limit = factor * (10 ** exponent)
+        if value_cents <= limit:
+            return limit
+    return 10 ** (exponent + 1)
+
+
 def export_csv(entries, path):
     with open(path, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f, delimiter=";")
@@ -192,10 +229,56 @@ def export_csv(entries, path):
 
 
 DATE_LINE_RE = re.compile(r"\b(\d{1,2}\.\d{1,2}\.\d{2,4})\b")
-AMOUNT_LINE_RE = re.compile(r"(-?)\s*((?:\d{1,3}(?:\.\d{3})+|\d+),\d{2})(-?)")
+AMOUNT_LINE_RE = re.compile(
+    r"(-?)\s*((?:\d{1,3}(?:\.\d{3})+|\d+),\d{2})\s*([SH])?(?:\s*(?:€|EUR))?")
+DATE_ONLY_RE = re.compile(
+    r"^(\d{1,2}\.\d{1,2}\.(\d{4}|\d{2})?)"
+    r"(\s+\d{1,2}\.\d{1,2}\.(\d{4}|\d{2})?)?$")
+DATE_TOKEN_RE = re.compile(r"\b(\d{1,2}\.\d{1,2}\.(\d{4}|\d{2})?)\b")
 SKIP_LINE_WORDS = (
     "saldo", "summe", "kontostand", "übertrag", "uebertrag", "zwischensumme",
+    "kontoauszug", "zeitraum", "seite", "buchungstag", "wertstellung",
+    "kontonummer", "kundennummer", "kundennr", "iban", "blz",
 )
+GENERIC_NOTE_LINES = {
+    "lastschrift", "gutschrift", "überweisung", "ueberweisung", "abbuchung",
+    "sepa-lastschrift", "sepa-gutschrift", "sepa-überweisung",
+    "sepa-ueberweisung", "kartenzahlung", "sonstige",
+}
+
+
+def _full_date(token, default_year):
+    parts = token.split(".")
+    if len(parts) < 2:
+        return None
+    year_part = parts[2] if len(parts) >= 3 and parts[2] else str(default_year)
+    if len(year_part) == 2:
+        year_part = "20" + year_part
+    return normalize_date("%s.%s.%s" % (parts[0], parts[1], year_part))
+
+
+def _statement_year(text):
+    match = re.search(r"zeitraum[^\n]{0,60}?(\d{1,2}\.\d{1,2}\.(\d{4}))", text, re.I)
+    if match:
+        return int(match.group(2))
+    match = re.search(r"kontoauszug[^\n]{0,40}?(\d{1,3})/(\d{4})", text, re.I)
+    if match:
+        return int(match.group(2))
+    for token in DATE_TOKEN_RE.finditer(text):
+        iso = _full_date(token.group(1), None)
+        if iso:
+            return int(iso[:4])
+    return datetime.date.today().year
+
+
+def _sign_from(match, suffix_group):
+    negative = bool(match.group(1)) or bool(match.group(3))
+    suffix = (match.group(suffix_group) or "").upper()
+    if suffix == "S":
+        negative = True
+    elif suffix == "H":
+        negative = False
+    return negative
 
 
 def parse_bank_amount(text):
@@ -251,35 +334,119 @@ def parse_csv_text(text):
     return parsed
 
 
+def _is_noise_note(lowered):
+    if lowered in GENERIC_NOTE_LINES or lowered.startswith("sepa-"):
+        return True
+    if "ing-diba" in lowered or "diba ag" in lowered:
+        return True
+    if lowered.startswith("nr "):
+        return True
+    if "google pay" in lowered or re.search(r"arn\d{6,}", lowered):
+        return True
+    if re.fullmatch(r"[\d.\s]{10,}", lowered):
+        return True
+    return False
+
+
+def _normalize_statement_text(text):
+    replacements = {
+        "\u2212": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u00a0": " ",
+        "\u202f": " ",
+        "\u2009": " ",
+        "\u2007": " ",
+    }
+    for old, new in replacements.items():
+        text = text.replace(old, new)
+    return text
+
+
+def _amounts_only_line(line, amount_matches):
+    if not amount_matches:
+        return False
+    if DATE_LINE_RE.search(line):
+        return False
+    rest = AMOUNT_LINE_RE.sub(" ", line)
+    rest = re.sub(r"(?i)\b[hs]\b", " ", rest)
+    rest = rest.replace("€", " ").replace("EUR", " ").replace("EUR", " ")
+    return not re.search(r"[A-Za-zÄÖÜäöüß]", rest)
+
+
 def parse_bank_lines(text):
+    text = _normalize_statement_text(text)
+    year = _statement_year(text)
     parsed = []
-    for line in text.splitlines():
-        if not line.strip():
+    pending = None
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
             continue
         lowered = line.lower()
         if any(word in lowered for word in SKIP_LINE_WORDS):
             continue
+
+        amount_matches = list(AMOUNT_LINE_RE.finditer(line))
+        amounts_only = _amounts_only_line(line, amount_matches)
+        if amounts_only:
+            if pending is None:
+                continue
+            match = amount_matches[-1]
+            cents = parse_amount(match.group(2))
+            if cents is None:
+                continue
+            if _sign_from(match, 3):
+                cents = -cents
+            parsed.append({
+                "date": pending["date"],
+                "cents": cents,
+                "note": " ".join(pending["notes"])[:120],
+            })
+            pending = None
+            continue
+
+        date_only = DATE_ONLY_RE.fullmatch(line)
+        if date_only:
+            iso = _full_date(date_only.group(1), year)
+            if iso:
+                pending = {"date": iso, "notes": []}
+            continue
+
         date_match = DATE_LINE_RE.search(line)
-        if not date_match:
-            continue
-        iso = normalize_date(date_match.group(0))
-        if not iso:
-            continue
-        amounts = list(AMOUNT_LINE_RE.finditer(line))
-        if not amounts:
-            continue
-        match = amounts[-1]
-        negative = bool(match.group(1)) or bool(match.group(3))
-        cents = parse_amount(match.group(2))
-        if cents is None:
-            continue
-        if negative:
-            cents = -cents
-        note = line[:match.start()] + " " + line[match.end():]
-        note = DATE_LINE_RE.sub(" ", note)
-        note = re.sub(r"[-+]?\d[\d.,]*,?\d{0,2}", " ", note)
-        note = re.sub(r"\s{2,}", " ", note).strip(" -;.,")
-        parsed.append({"date": iso, "cents": cents, "note": note[:120]})
+        if date_match and amount_matches:
+            iso = _full_date(date_match.group(1), year)
+            match = amount_matches[-1]
+            cents = parse_amount(match.group(2))
+            if iso and cents is not None:
+                if _sign_from(match, 3):
+                    cents = -cents
+                note = line[:match.start()] + " " + line[match.end():]
+                note = DATE_LINE_RE.sub(" ", note)
+                note = re.sub(r"[-+]?\d[\d.,]*,?\d{0,2}", " ", note)
+                note = note.replace("€", " ").replace("EUR", " ")
+                note = re.sub(r"(?i)\b[hs]\b", " ", note)
+                note = re.sub(r"\s{2,}", " ", note).strip(" -;.,")
+                parsed.append({"date": iso, "cents": cents, "note": note[:120]})
+                continue
+
+        if date_match:
+            iso = _full_date(date_match.group(1), year)
+            if iso:
+                if pending is None or (pending["date"] != iso and not pending["notes"]):
+                    pending = {"date": iso, "notes": []}
+                    rest = line[date_match.end():].strip()
+                    if rest and not _is_noise_note(lowered):
+                        pending["notes"].append(rest)
+                elif not _is_noise_note(lowered):
+                    pending["notes"].append(line)
+                continue
+
+        if pending is not None:
+            if not _is_noise_note(lowered):
+                pending["notes"].append(line)
+
     return parsed
 
 
@@ -354,17 +521,22 @@ def _extract_pdf_text_builtin(path):
             pass
         if b"(" not in raw:
             continue
-        parts = []
-        for string_match in re.finditer(rb"\((?:\\.|[^\\()])*\)", raw):
-            part = string_match.group(0)[1:-1]
-            part = re.sub(rb"\\([()\\])", rb"\1", part)
-            part = re.sub(
-                rb"\\([0-7]{1,3})",
-                lambda octal: bytes([int(octal.group(1), 8) & 0xFF]),
-                part)
-            parts.append(part)
-        if parts:
-            chunks.append(b"\n".join(parts).decode("latin-1", "replace"))
+        lines = []
+        for op_match in re.finditer(
+                rb"\((?:\\.|[^\\()])*\)\s*Tj|\[.*?\]\s*TJ", raw, re.S):
+            parts = []
+            for string_match in re.finditer(rb"\((?:\\.|[^\\()])*\)", op_match.group(0)):
+                part = string_match.group(0)[1:-1]
+                part = re.sub(rb"\\([()\\])", rb"\1", part)
+                part = re.sub(
+                    rb"\\([0-7]{1,3})",
+                    lambda octal: bytes([int(octal.group(1), 8) & 0xFF]),
+                    part)
+                parts.append(part)
+            if parts:
+                lines.append(b" ".join(parts).decode("latin-1", "replace"))
+        if lines:
+            chunks.append("\n".join(lines))
     return "\n".join(chunks)
 
 
@@ -380,7 +552,19 @@ if TK_AVAILABLE:
             self._refresh()
 
         def _build_ui(self):
-            filter_frame = ttk.Frame(self.root, padding=(10, 10, 10, 0))
+            self.notebook = ttk.Notebook(self.root)
+            self.notebook.pack(fill="both", expand=True)
+            tab_data = ttk.Frame(self.notebook)
+            tab_chart = ttk.Frame(self.notebook)
+            self.notebook.add(tab_data, text="Buchungen")
+            self.notebook.add(tab_chart, text="Diagramm")
+            self.notebook.bind("<<NotebookTabChanged>>", lambda e: self._draw_chart())
+
+            self.chart_canvas = tk.Canvas(tab_chart, bg="white", highlightthickness=0)
+            self.chart_canvas.pack(fill="both", expand=True)
+            self.chart_canvas.bind("<Configure>", lambda e: self._draw_chart())
+
+            filter_frame = ttk.Frame(tab_data, padding=(10, 10, 10, 0))
             filter_frame.pack(fill="x")
             ttk.Label(filter_frame, text="Jahr:").pack(side="left")
             self.year_var = tk.StringVar(value="Alle")
@@ -400,7 +584,7 @@ if TK_AVAILABLE:
             ttk.Label(self.root, textvariable=self.summary_var, padding=(12, 8),
                       font=("", 11, "bold")).pack(fill="x")
 
-            main_pane = ttk.PanedWindow(self.root, orient="horizontal")
+            main_pane = ttk.PanedWindow(tab_data, orient="horizontal")
             main_pane.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
             left = ttk.Frame(main_pane)
@@ -434,7 +618,7 @@ if TK_AVAILABLE:
             self.cat_tree.pack(side="left", fill="both", expand=True)
             cat_scroll.pack(side="right", fill="y")
 
-            form = ttk.LabelFrame(self.root, text=" Neuer Eintrag ", padding=10)
+            form = ttk.LabelFrame(tab_data, text=" Neuer Eintrag ", padding=10)
             form.pack(fill="x", padx=10, pady=(0, 10))
 
             ttk.Label(form, text="Datum:").grid(row=0, column=0, sticky="w")
@@ -466,7 +650,7 @@ if TK_AVAILABLE:
             ttk.Button(form, text="Hinzufügen", command=self.on_add).grid(row=1, column=5)
             form.columnconfigure(4, weight=1)
 
-            actions = ttk.Frame(self.root, padding=(10, 0, 10, 10))
+            actions = ttk.Frame(tab_data, padding=(10, 0, 10, 10))
             actions.pack(fill="x")
             ttk.Button(actions, text="Ausgewählten Eintrag löschen",
                        command=self.on_delete).pack(side="left")
@@ -478,6 +662,86 @@ if TK_AVAILABLE:
             self.status_var = tk.StringVar(value="")
             ttk.Label(self.root, textvariable=self.status_var, padding=(12, 2),
                       foreground="#555555").pack(fill="x")
+
+        def _draw_chart(self):
+            canvas = self.chart_canvas
+            canvas.delete("all")
+            width = canvas.winfo_width()
+            height = canvas.winfo_height()
+            if width < 80 or height < 80:
+                return
+
+            year, _month = self._current_filter()
+            labels, income, expense = time_series(self.entries, year)
+            if not labels or not any(income) and not any(expense):
+                canvas.create_text(width / 2, height / 2,
+                                   text="Keine Daten im gewählten Zeitraum",
+                                   fill="#888888", font=("", 13))
+                return
+
+            balance = [i - e for i, e in zip(income, expense)]
+            pad_left, pad_right, pad_top, pad_bottom = 70, 20, 46, 40
+            plot_w = width - pad_left - pad_right
+            plot_h = height - pad_top - pad_bottom
+
+            max_val = nice_ceiling(max(max(income, default=0), max(expense, default=0), 1))
+            min_val = min(min(balance, default=0), 0)
+            if min_val < 0:
+                min_val = -nice_ceiling(-min_val)
+            span = max_val - min_val
+
+            def y_of(value):
+                return pad_top + plot_h * (1 - (value - min_val) / span)
+
+            zero_y = y_of(0)
+            canvas.create_line(pad_left, zero_y, width - pad_right, zero_y,
+                               fill="#c3c9d4", width=1)
+            gridlines = 5
+            for i in range(gridlines + 1):
+                value = min_val + span * i / gridlines
+                y = y_of(value)
+                canvas.create_line(pad_left, y, width - pad_right, y,
+                                   fill="#eef1f6", width=1)
+                canvas.create_text(6, y, anchor="w", fill="#6b7280",
+                                   text=cents_to_euro(int(value)), font=("", 8))
+
+            n = len(labels)
+            group_w = plot_w / n
+            bar_w = group_w * 0.3
+            line_points = []
+            for i in range(n):
+                center = pad_left + group_w * (i + 0.5)
+                income_h = (y_of(income[i]), y_of(0)) if income[i] else None
+                if income[i]:
+                    y1, y0 = income_h
+                    canvas.create_rectangle(center - bar_w - 2, y1, center - 2, y0,
+                                            fill="#16a34a", outline="")
+                if expense[i]:
+                    canvas.create_rectangle(center + 2, y_of(expense[i]), center + bar_w + 2, y_of(0),
+                                            fill="#dc2626", outline="")
+                line_points.append((center, y_of(balance[i])))
+                canvas.create_text(center, height - 22, fill="#6b7280",
+                                   text=labels[i], font=("", 8))
+
+            if len(line_points) > 1:
+                canvas.create_line(line_points, fill="#2563eb", width=2, smooth=True)
+            for x, y in line_points:
+                canvas.create_oval(x - 3, y - 3, x + 3, y + 3,
+                                   fill="#2563eb", outline="")
+
+            title = "Jahresverlauf %d" % year if year is not None else "Verlauf über alle Jahre"
+            canvas.create_text(pad_left, 16, anchor="w", fill="#1e2430",
+                               text=title, font=("", 11, "bold"))
+
+            legend_x = pad_left
+            legend_y = 32
+            for color, label in (("#16a34a", "Einnahmen"), ("#dc2626", "Ausgaben"),
+                                 ("#2563eb", "Saldo (Delta)")):
+                canvas.create_rectangle(legend_x, legend_y, legend_x + 12, legend_y + 12,
+                                        fill=color, outline="")
+                canvas.create_text(legend_x + 18, legend_y + 6, anchor="w",
+                                   fill="#333333", text=label, font=("", 9))
+                legend_x += 130
 
         def _current_filter(self):
             year = self.year_var.get()
@@ -532,6 +796,7 @@ if TK_AVAILABLE:
                     if category in cat_sum:
                         self.cat_tree.insert("", "end", values=(
                             category, cents_to_euro(cat_sum[category])))
+            self._draw_chart()
 
         def on_add(self):
             try:
@@ -674,7 +939,20 @@ if TK_AVAILABLE:
                        command=preview.destroy).pack(side="right", padx=8)
 
 
+def debug_import(path):
+    text = extract_pdf_text(path) if path.lower().endswith(".pdf") else open(
+        path, "r", encoding="utf-8-sig", errors="replace").read()
+    print("=== Extrahierter Text ===")
+    print(text)
+    print("=== Erkannte Buchungen ===")
+    for entry in parse_bank_lines(text):
+        print("%s  %s  %s" % (entry["date"], cents_to_euro(entry["cents"]), entry["note"]))
+    return 0
+
+
 def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "--debug-import":
+        return debug_import(sys.argv[2])
     if not TK_AVAILABLE:
         print("tkinter ist nicht verfügbar. Bitte Python mit tkinter installieren,")
         print("z. B. mit: sudo apt install python3-tk")

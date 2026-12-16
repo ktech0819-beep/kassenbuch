@@ -43,6 +43,9 @@ getrennten Zeilen stehen:
 - Kennzeichnungen `S` (Soll/Ausgabe) und `H` (Haben/Einnahme) am Betrag
 - Jahreszahlen, die im Datum fehlen, werden aus der Zeitspanne des Auszugs
   abgeleitet (z. B. `Zeitraum: 01.01.2026 - 31.01.2026`)
+- Stehen in einer Zeile **Betrag und Saldo** hintereinander (z. B.
+  `15.01.2026 MIETE JANUAR -1.234,56 S 4.265,44 H`), wird der vorletzte Wert
+  als Buchungsbetrag gewertet, der letzte (Saldo) ignoriert
 - Textzeilen wie `Lastschrift`/`SEPA-LASTSCHRIFT` werden aus der Notiz gefiltert
 
 ## Datenspeicherung

@@ -230,8 +230,6 @@ def export_csv(entries, path):
 
 DATE_LINE_RE = re.compile(r"\b(\d{1,2}\.\d{1,2}\.\d{2,4})\b")
 AMOUNT_LINE_RE = re.compile(r"(-?)\s*((?:\d{1,3}(?:\.\d{3})+|\d+),\d{2})(-?)\s*([SH])?")
-AMOUNT_ONLY_RE = re.compile(
-    r"^([-+]?)\s*((?:\d{1,3}(?:\.\d{3})+|\d+),\d{2})\s*([SH])?$", re.I)
 DATE_ONLY_RE = re.compile(
     r"^(\d{1,2}\.\d{1,2}\.(\d{4}|\d{2})?)"
     r"(\s+\d{1,2}\.\d{1,2}\.(\d{4}|\d{2})?)?$")
@@ -348,14 +346,16 @@ def parse_bank_lines(text):
         if any(word in lowered for word in SKIP_LINE_WORDS):
             continue
 
-        amount_only = AMOUNT_ONLY_RE.fullmatch(line)
-        if amount_only:
+        amount_matches = list(AMOUNT_LINE_RE.finditer(line))
+        amounts_only = bool(amount_matches) and not AMOUNT_LINE_RE.sub(" ", line).strip()
+        if amounts_only:
             if pending is None:
                 continue
-            cents = parse_amount(amount_only.group(2))
+            match = amount_matches[0]
+            cents = parse_amount(match.group(2))
             if cents is None:
                 continue
-            if _sign_from(amount_only, 3):
+            if _sign_from(match, 4):
                 cents = -cents
             parsed.append({
                 "date": pending["date"],
@@ -373,10 +373,9 @@ def parse_bank_lines(text):
             continue
 
         date_match = DATE_LINE_RE.search(line)
-        amounts = list(AMOUNT_LINE_RE.finditer(line))
-        if date_match and amounts:
+        if date_match and amount_matches:
             iso = _full_date(date_match.group(1), year)
-            match = amounts[-1]
+            match = amount_matches[-2] if len(amount_matches) >= 2 else amount_matches[-1]
             cents = parse_amount(match.group(2))
             if iso and cents is not None:
                 if _sign_from(match, 4):
@@ -384,6 +383,7 @@ def parse_bank_lines(text):
                 note = line[:match.start()] + " " + line[match.end():]
                 note = DATE_LINE_RE.sub(" ", note)
                 note = re.sub(r"[-+]?\d[\d.,]*,?\d{0,2}", " ", note)
+                note = re.sub(r"(?i)\b[hs]\b", " ", note)
                 note = re.sub(r"\s{2,}", " ", note).strip(" -;.,")
                 parsed.append({"date": iso, "cents": cents, "note": note[:120]})
                 continue

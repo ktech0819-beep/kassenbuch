@@ -12,6 +12,7 @@ import csv
 import datetime
 import json
 import os
+import re
 import sys
 import uuid
 
@@ -190,6 +191,183 @@ def export_csv(entries, path):
             ])
 
 
+DATE_LINE_RE = re.compile(r"\b(\d{1,2}\.\d{1,2}\.\d{2,4})\b")
+AMOUNT_LINE_RE = re.compile(r"(-?)\s*((?:\d{1,3}(?:\.\d{3})+|\d+),\d{2})(-?)")
+SKIP_LINE_WORDS = (
+    "saldo", "summe", "kontostand", "übertrag", "uebertrag", "zwischensumme",
+)
+
+
+def parse_bank_amount(text):
+    value = str(text).strip().replace(" ", "").replace("\xa0", "").replace("'", "")
+    negative = False
+    if value.endswith("-"):
+        negative = True
+        value = value[:-1]
+    if value.startswith("-"):
+        negative = True
+        value = value[1:]
+    elif value.startswith("+"):
+        value = value[1:]
+    cents = parse_amount(value)
+    if cents is None:
+        return None
+    return -cents if negative else cents
+
+
+def parse_csv_text(text):
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return []
+    sample = lines[0]
+    delimiter = ";" if sample.count(";") >= sample.count(",") else ","
+    rows = list(csv.reader(lines, delimiter=delimiter))
+    header = [cell.strip().strip('"').lower() for cell in rows[0]]
+
+    def find_col(names):
+        for index, head in enumerate(header):
+            if any(name in head for name in names):
+                return index
+        return None
+
+    date_i = find_col(("buchungstag", "buchungsdatum", "datum", "valuta", "date"))
+    amount_i = find_col(("betrag", "umsatz", "wert", "amount"))
+    note_i = find_col(("verwendung", "buchungstext", "beschreibung", "text", "notiz"))
+    if date_i is None or amount_i is None:
+        return []
+
+    parsed = []
+    for row in rows[1:]:
+        if len(row) <= max(date_i, amount_i):
+            continue
+        iso = normalize_date(row[date_i])
+        cents = parse_bank_amount(row[amount_i])
+        if not iso or cents is None:
+            continue
+        note = ""
+        if note_i is not None and note_i < len(row):
+            note = row[note_i].strip()[:120]
+        parsed.append({"date": iso, "cents": cents, "note": note})
+    return parsed
+
+
+def parse_bank_lines(text):
+    parsed = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        lowered = line.lower()
+        if any(word in lowered for word in SKIP_LINE_WORDS):
+            continue
+        date_match = DATE_LINE_RE.search(line)
+        if not date_match:
+            continue
+        iso = normalize_date(date_match.group(0))
+        if not iso:
+            continue
+        amounts = list(AMOUNT_LINE_RE.finditer(line))
+        if not amounts:
+            continue
+        match = amounts[-1]
+        negative = bool(match.group(1)) or bool(match.group(3))
+        cents = parse_amount(match.group(2))
+        if cents is None:
+            continue
+        if negative:
+            cents = -cents
+        note = line[:match.start()] + " " + line[match.end():]
+        note = DATE_LINE_RE.sub(" ", note)
+        note = re.sub(r"[-+]?\d[\d.,]*,?\d{0,2}", " ", note)
+        note = re.sub(r"\s{2,}", " ", note).strip(" -;.,")
+        parsed.append({"date": iso, "cents": cents, "note": note[:120]})
+    return parsed
+
+
+def merge_new_entries(existing, parsed):
+    known = {(e["date"], abs(e["cents"]), e["note"]) for e in existing}
+    added = []
+    skipped = 0
+    for item in parsed:
+        key = (item["date"], abs(item["cents"]), item["note"])
+        if key in known:
+            skipped += 1
+            continue
+        known.add(key)
+        income = item["cents"] > 0
+        added.append({
+            "id": uuid.uuid4().hex,
+            "date": item["date"],
+            "kind": "Einnahme" if income else "Ausgabe",
+            "category": "Sonstige Einnahmen" if income else "Sonstiges",
+            "cents": abs(item["cents"]),
+            "note": item["note"],
+        })
+    return added, skipped
+
+
+def parse_import_file(path):
+    extension = os.path.splitext(path)[1].lower()
+    if extension == ".pdf":
+        text = extract_pdf_text(path)
+    else:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+            text = f.read()
+    if extension == ".csv":
+        return parse_csv_text(text)
+    return parse_bank_lines(text)
+
+
+def extract_pdf_text(path):
+    for module_name in ("pypdf", "PyPDF2"):
+        try:
+            module = __import__(module_name, fromlist=["PdfReader"])
+            reader = module.PdfReader(path)
+            return "\n".join((page.extract_text() or "") for page in reader.pages)
+        except ImportError:
+            continue
+        except Exception:
+            continue
+    try:
+        import shutil
+        import subprocess
+        if shutil.which("pdftotext"):
+            result = subprocess.run(
+                ["pdftotext", "-layout", path, "-"],
+                capture_output=True, check=True)
+            return result.stdout.decode("utf-8", "replace")
+    except Exception:
+        pass
+    return _extract_pdf_text_builtin(path)
+
+
+def _extract_pdf_text_builtin(path):
+    import zlib
+    with open(path, "rb") as f:
+        data = f.read()
+    chunks = []
+    for stream_match in re.finditer(
+            rb"stream(?:\r\n|\n|\r)(.*?)endstream", data, re.S):
+        raw = stream_match.group(1)
+        try:
+            raw = zlib.decompress(raw)
+        except Exception:
+            pass
+        if b"(" not in raw:
+            continue
+        parts = []
+        for string_match in re.finditer(rb"\((?:\\.|[^\\()])*\)", raw):
+            part = string_match.group(0)[1:-1]
+            part = re.sub(rb"\\([()\\])", rb"\1", part)
+            part = re.sub(
+                rb"\\([0-7]{1,3})",
+                lambda octal: bytes([int(octal.group(1), 8) & 0xFF]),
+                part)
+            parts.append(part)
+        if parts:
+            chunks.append(b"\n".join(parts).decode("latin-1", "replace"))
+    return "\n".join(chunks)
+
+
 if TK_AVAILABLE:
 
     class KassenbuchApp:
@@ -294,6 +472,8 @@ if TK_AVAILABLE:
                        command=self.on_delete).pack(side="left")
             ttk.Button(actions, text="CSV-Export (Excel)",
                        command=self.on_export).pack(side="left", padx=8)
+            ttk.Button(actions, text="Importieren (CSV/PDF)",
+                       command=self.on_import).pack(side="left")
 
             self.status_var = tk.StringVar(value="")
             ttk.Label(self.root, textvariable=self.status_var, padding=(12, 2),
@@ -400,6 +580,98 @@ if TK_AVAILABLE:
                 return
             export_csv(self._visible(), path)
             self.status_var.set("Exportiert: %s" % path)
+
+        def on_import(self):
+            path = filedialog.askopenfilename(
+                filetypes=[
+                    ("Kontoauszug / Buchungen", "*.csv;*.pdf;*.txt"),
+                    ("CSV", "*.csv"),
+                    ("PDF", "*.pdf"),
+                    ("Text", "*.txt"),
+                ])
+            if not path:
+                return
+            try:
+                parsed = parse_import_file(path)
+            except Exception as exc:
+                messagebox.showerror(
+                    "Import fehlgeschlagen",
+                    "Die Datei konnte nicht gelesen werden:\n%s" % exc)
+                return
+            if not parsed:
+                messagebox.showinfo(
+                    "Import",
+                    "Keine Buchungen erkannt.\n\n"
+                    "Unterstützt werden CSV-Dateien mit Spalten für Datum und "
+                    "Betrag sowie PDF-/Text-Kontoauszüge mit Zeilen im Format "
+                    "'Datum ... Betrag'.")
+                return
+            self._show_import_preview(path, parsed)
+
+        def _show_import_preview(self, path, parsed):
+            preview = tk.Toplevel(self.root)
+            preview.title("Import-Vorschau (%d Buchungen)" % len(parsed))
+            preview.geometry("720x480")
+            preview.transient(self.root)
+
+            ttk.Label(preview, text=os.path.basename(path), padding=(10, 8)).pack(fill="x")
+            ttk.Label(
+                preview,
+                text="Kategorie wird auf 'Sonstiges' gesetzt und kann danach "
+                     "im Hauptfenster geändert werden. Markierte Zeilen "
+                     "ausschließen, dann 'Übernehmen'.",
+                wraplength=680, padding=(10, 0)).pack(fill="x")
+
+            columns = ("datum", "betrag", "notiz")
+            tree = ttk.Treeview(preview, columns=columns, show="headings",
+                                selectmode="extended")
+            for key, label, width, anchor in (
+                    ("datum", "Datum", 100, "w"),
+                    ("betrag", "Betrag", 110, "e"),
+                    ("notiz", "Notiz", 440, "w")):
+                tree.heading(key, text=label)
+                tree.column(key, width=width, anchor=anchor)
+            scroll = ttk.Scrollbar(preview, orient="vertical", command=tree.yview)
+            tree.configure(yscrollcommand=scroll.set)
+            tree.pack(fill="both", expand=True, padx=10, pady=(8, 4))
+            scroll.place(relx=1.0, rely=0.12, relheight=0.75, anchor="ne")
+
+            row_ids = {}
+            for item in parsed:
+                iid = tree.insert("", "end", values=(
+                    datetime.date.fromisoformat(item["date"]).strftime("%d.%m.%Y"),
+                    cents_to_euro(item["cents"]),
+                    item["note"],
+                ))
+                row_ids[iid] = item
+            tree.tag_configure("negativ", foreground="#991b1b")
+
+            button_bar = ttk.Frame(preview, padding=10)
+            button_bar.pack(fill="x")
+
+            def remove_selected():
+                for iid in tree.selection():
+                    row_ids.pop(iid, None)
+                    tree.delete(iid)
+
+            def apply_import():
+                chosen = list(row_ids.values())
+                preview.destroy()
+                added, skipped = merge_new_entries(self.entries, chosen)
+                if added:
+                    self.entries.extend(added)
+                    save_entries(self.entries)
+                    self._refresh()
+                self.status_var.set(
+                    "Import: %d übernommen, %d Duplikate übersprungen "
+                    "(aus %s)" % (len(added), skipped, os.path.basename(path)))
+
+            ttk.Button(button_bar, text="Markierte entfernen",
+                       command=remove_selected).pack(side="left")
+            ttk.Button(button_bar, text="Übernehmen",
+                       command=apply_import).pack(side="right")
+            ttk.Button(button_bar, text="Abbrechen",
+                       command=preview.destroy).pack(side="right", padx=8)
 
 
 def main():

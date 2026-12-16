@@ -19,6 +19,20 @@ Falls tkinter fehlt (Linux): `sudo apt install python3-tk`
 - **Kategorie-Aufstellung**: Beträge je Kategorie für den gewählten Zeitraum
 - **Löschen** einzelner Einträge (mit Rückfrage)
 - **CSV-Export** (Excel-kompatibel, Semikolon-getrennt) der angezeigten Einträge
+- **Import** von Kontoauszügen als CSV oder PDF/TXT:
+  - CSV mit Spalten für Buchungstag/Datum und Betrag (Trenner `;` oder `,`)
+  - PDF/Text mit Zeilen im Format `TT.MM.JJJJ Text   Betrag` (z. B. Kontoauszüge)
+  - Vor dem Übernehmen erscheint eine **Vorschau**, in der Buchungen aussortiert werden können
+  - Bereits vorhandene Buchungen werden als **Duplikate** erkannt und übersprungen
+  - Kategorie wird auf „Sonstiges"/„Sonstige Einnahmen" gesetzt und lässt sich danach ändern
+
+### Hinweise zum PDF-Import
+
+PDF-Kontoauszüge sind nicht standardisiert. Der Import liest den Text der PDF
+aus (eingebauter Extraktor, optional mit besserer Qualität via `pip install
+pypdf`) und erkennt per Heuristik Zeilen mit Datum und Betrag. Saldo- und
+Summenzeilen werden ignoriert. Prüfe die Vorschau vor dem Übernehmen – nicht
+erkannte Buchungen lassen sich manuell nachtragen.
 
 ## Datenspeicherung
 
